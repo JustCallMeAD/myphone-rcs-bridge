@@ -29,7 +29,7 @@ import (
 )
 
 // Version is reported to My Phone in the "ready" event.
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 // ---------------------------------------------------------------- Wire format
 
@@ -43,6 +43,7 @@ type Command struct {
 	Text           string            `json:"text,omitempty"`
 	Limit          int64             `json:"limit,omitempty"`
 	MediaID        string            `json:"mediaId,omitempty"`
+	PartID         string            `json:"partId,omitempty"` // for fullMedia
 	Cookies        map[string]string `json:"cookies,omitempty"`
 	Device         int               `json:"device,omitempty"`
 	Key            string            `json:"key,omitempty"`
@@ -99,13 +100,19 @@ type SIM struct {
 	Number  string `json:"number"`
 }
 
-// Media is a picture, video or file in a message.
+// Media is a picture, video or file in a message. MediaID is empty while the phone has not put the
+// whole file on Google's server yet (it is asked to with fullMedia): then there is only the small
+// preview, by ThumbID, or nothing. Data is a small file sent inside the message itself.
 type Media struct {
-	MediaID string `json:"mediaId"`
-	Key     string `json:"key"`
-	Mime    string `json:"mime"`
-	Name    string `json:"name"`
-	Size    int64  `json:"size"`
+	MediaID  string `json:"mediaId"`
+	Key      string `json:"key"`
+	Mime     string `json:"mime"`
+	Name     string `json:"name"`
+	Size     int64  `json:"size"`
+	ThumbID  string `json:"thumbId,omitempty"`
+	ThumbKey string `json:"thumbKey,omitempty"`
+	PartID   string `json:"partId,omitempty"`
+	Data     string `json:"data,omitempty"`
 }
 
 // Message is one message.
@@ -777,7 +784,64 @@ func (b *bridge) media(cmd Command) {
 		fail(cmd.ID, "download_failed", err)
 		return
 	}
+	if len(data) == 0 {
+		// Gone from Google's server, or not there yet.
+		fail(cmd.ID, "download_empty", nil)
+		return
+	}
 	reply(cmd.ID, map[string]any{"data": base64.StdEncoding.EncodeToString(data)})
+}
+
+// fullMedia asks the phone to put a message's whole picture or video on Google's server. The message
+// then comes again (a "message" event) with its mediaId.
+func (b *bridge) fullMedia(cmd Command) {
+	cli := b.current()
+	if cli == nil {
+		fail(cmd.ID, "not_connected", nil)
+		return
+	}
+	if cmd.MessageID == "" || cmd.PartID == "" {
+		fail(cmd.ID, "bad_media", nil)
+		return
+	}
+	if _, err := cli.GetFullSizeImage(b.ctx, cmd.MessageID, cmd.PartID); err != nil {
+		fail(cmd.ID, "request_failed", err)
+		return
+	}
+	reply(cmd.ID, nil)
+}
+
+// convertMedia describes a picture, video or file in a message.
+func convertMedia(partID string, mc *gmproto.MediaContent) Media {
+	mime := mc.GetMimeType()
+	if mime == "" {
+		// Not all messages say: the format then tells.
+		mime = libgm.FormatToMediaType[mc.GetFormat()].Format
+	}
+	if mime == "" {
+		switch mc.GetFormat() {
+		case gmproto.MediaFormats_IMAGE_UNSPECIFIED:
+			mime = "image/*"
+		case gmproto.MediaFormats_VIDEO_UNSPECIFIED:
+			mime = "video/*"
+		case gmproto.MediaFormats_AUDIO_UNSPECIFIED:
+			mime = "audio/*"
+		}
+	}
+	media := Media{
+		MediaID:  mc.GetMediaID(),
+		Key:      base64.StdEncoding.EncodeToString(mc.GetDecryptionKey()),
+		Mime:     mime,
+		Name:     mc.GetMediaName(),
+		Size:     mc.GetSize(),
+		ThumbID:  mc.GetThumbnailMediaID(),
+		ThumbKey: base64.StdEncoding.EncodeToString(mc.GetThumbnailDecryptionKey()),
+		PartID:   partID,
+	}
+	if media.MediaID == "" && len(mc.GetMediaData()) > 0 && len(mc.GetMediaData()) <= 256<<10 {
+		media.Data = base64.StdEncoding.EncodeToString(mc.GetMediaData())
+	}
+	return media
 }
 
 func (b *bridge) unpair(cmd Command) {
@@ -830,13 +894,7 @@ func (b *bridge) convertMessage(m *gmproto.Message) Message {
 			text = append(text, content.GetContent())
 		}
 		if mc := info.GetMediaContent(); mc != nil {
-			media = append(media, Media{
-				MediaID: mc.GetMediaID(),
-				Key:     base64.StdEncoding.EncodeToString(mc.GetDecryptionKey()),
-				Mime:    mc.GetMimeType(),
-				Name:    mc.GetMediaName(),
-				Size:    mc.GetSize(),
-			})
+			media = append(media, convertMedia(info.GetActionMessageID(), mc))
 		}
 	}
 	b.mu.Lock()
@@ -938,6 +996,8 @@ func main() {
 			go b.markRead(cmd)
 		case "media":
 			go b.media(cmd)
+		case "fullMedia":
+			go b.fullMedia(cmd)
 		case "unpair":
 			b.unpair(cmd)
 		case "stop":

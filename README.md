@@ -23,6 +23,7 @@ Commands (each with a numeric `id`, answered by `{"id":…, "ok":true|false, …
 | `send` | `conversationId`, `text`, optional `replyTo`, `sim` | |
 | `markRead` | `conversationId`, `messageId` | |
 | `media` | `mediaId`, `key` (base64) | `data` (base64) |
+| `fullMedia` | `messageId`, `partId` | asks the phone to put the whole file on Google's server; the message comes again with its `mediaId` |
 | `sendMedia` | `conversationId`, `data` (base64), `name`, `mime`, optional `text`, `replyTo`, `sim` | |
 | `react` | `conversationId`, `messageId`, `emoji`, `remove` | |
 | `setTyping` | `conversationId` | |
