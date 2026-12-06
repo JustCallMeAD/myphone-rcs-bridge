@@ -29,7 +29,7 @@ import (
 )
 
 // Version is reported to My Phone in the "ready" event.
-const Version = "1.1.0"
+const Version = "1.1.1"
 
 // ---------------------------------------------------------------- Wire format
 
@@ -566,15 +566,49 @@ func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
 		req.Reply = &gmproto.ReplyPayload{MessageID: cmd.ReplyTo}
 	}
 	resp, err := cli.SendMessage(b.ctx, req)
+	// The phone's temporary refusals are tried again a few times, as the upstream bridge does.
+	for attempt := 0; err == nil && transientSendFailure(resp.GetStatus()) && attempt < len(sendRetryBackoff); attempt++ {
+		select {
+		case <-b.ctx.Done():
+			fail(cmd.ID, "send_failed", b.ctx.Err())
+			return
+		case <-time.After(sendRetryBackoff[attempt]):
+		}
+		resp, err = cli.SendMessage(b.ctx, req)
+	}
 	if err != nil {
+		if errors.Is(err, libgm.ErrPhoneNotResponding) {
+			// Google has it: the phone sends it once it answers, so it must not be sent again.
+			fail(cmd.ID, "send_phone_asleep", err)
+			return
+		}
 		fail(cmd.ID, "send_failed", err)
 		return
 	}
-	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
-		fail(cmd.ID, "send_failed", fmt.Errorf("Google Messages did not take the message (%s)", resp.GetStatus().String()))
+	if status := resp.GetStatus(); status != gmproto.SendMessageResponse_SUCCESS {
+		// The code says which refusal it was (the app logs it); the status name is in the message.
+		code := map[gmproto.SendMessageResponse_Status]string{
+			gmproto.SendMessageResponse_UNKNOWN:   "send_rejected",
+			gmproto.SendMessageResponse_FAILURE_2: "send_failure_2",
+			gmproto.SendMessageResponse_FAILURE_3: "send_failure_3",
+			gmproto.SendMessageResponse_FAILURE_4: "send_not_default",
+		}[status]
+		if code == "" {
+			code = "send_failed"
+		}
+		if status == gmproto.SendMessageResponse_UNKNOWN && strings.ContainsRune(resp.GetGoogleAccountSwitch().GetAccount(), '@') {
+			code = "send_account_switch"
+		}
+		fail(cmd.ID, code, fmt.Errorf("Google Messages did not take the message (%s)", status.String()))
 		return
 	}
 	reply(cmd.ID, nil)
+}
+
+var sendRetryBackoff = []time.Duration{3 * time.Second, 8 * time.Second, 20 * time.Second}
+
+func transientSendFailure(status gmproto.SendMessageResponse_Status) bool {
+	return status == gmproto.SendMessageResponse_FAILURE_2 || status == gmproto.SendMessageResponse_FAILURE_3
 }
 
 // react adds (or, with remove, takes off) an emoji reaction on a message.
