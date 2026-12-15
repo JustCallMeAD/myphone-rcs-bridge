@@ -18,7 +18,7 @@ Commands (each with a numeric `id`, answered by `{"id":…, "ok":true|false, …
 | --- | --- | --- |
 | `start` | `session` (the JSON from a `session` event, or `null` to pair) | `pairing`: true when a QR code follows |
 | `startGoogle` | `cookies` (Google sign-in cookies: SID, HSID, SSID, APISID, SAPISID, OSID, __Secure-1PSIDTS) | `pairing`: true; an `emoji` event follows, to tap on the phone |
-| `conversations` | `limit` | `conversations`: list |
+| `conversations` | `limit` | `conversations`: list; `withoutId`: how many more came without an id |
 | `messages` | `conversationId`, `limit` | `messages`: list, oldest last |
 | `send` | `conversationId`, `text`, optional `replyTo`, `sim` | |
 | `markRead` | `conversationId`, `messageId` | |
@@ -35,7 +35,9 @@ Commands (each with a numeric `id`, answered by `{"id":…, "ok":true|false, …
 | `unpair` | | |
 | `stop` | | |
 
-Events: `qr` (`url` to show as a QR code), `emoji` (`emoji` to tap on the phone when pairing through the Google account), `paired`, `pairFailed`, `session` (keep it, encrypted, to `start` again later), `connected`, `ready`, `conversation`, `message` (with `reactions` and `replyTo`), `typing`, `state`, `disconnected`, `unpaired`.
+Events: `qr` (`url` to show as a QR code), `emoji` (`emoji` to tap on the phone when pairing through the Google account), `paired`, `pairFailed`, `session` (keep it, encrypted, to `start` again later), `connected`, `ready`, `conversation`, `message` (with `reactions` and `replyTo`), `typing`, `state`, `resync` (load again what came during a silence), `noId` (something came without its id and was left out), `refused` (Google no longer takes this pairing), `disconnected`, `unpaired`.
+
+A failed command has a `code`. For a send: `send_phone_asleep` (Google has it), `send_unconfirmed` (it may have gone), `send_rejected`, `send_refused_unknown`, `send_refused_for_now`, `send_not_default`, `send_no_sim`, `send_account_switch`, `send_unpaired`, `no_conversation`, `send_failed`.
 
 ## Building
 

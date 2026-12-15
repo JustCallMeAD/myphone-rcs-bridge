@@ -29,7 +29,7 @@ import (
 )
 
 // Version is reported to My Phone in the "ready" event.
-const Version = "1.1.1"
+const Version = "1.2.0"
 
 // ---------------------------------------------------------------- Wire format
 
@@ -191,11 +191,22 @@ type bridge struct {
 	convs  map[string]*gmproto.Conversation
 	self   map[string]bool // this phone's own participant ids (its SIMs)
 	paired chan *gmproto.PairedData
+
+	// Conversations that are end-to-end encrypted now, and when each was last said to be or not to be
+	// (its "now encrypted" lines): Google Messages wants those sends marked as RCS.
+	encrypted map[string]encryption
+	quiet     bool // nothing came for a while: what was missed is asked for once something comes again
+	noSIM     bool // the phone last said it has no SIM card
+}
+
+type encryption struct {
+	on bool
+	at int64
 }
 
 func newBridge(log zerolog.Logger) *bridge {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &bridge{log: log, ctx: ctx, cancel: cancel, sims: map[string]*gmproto.SIMCard{}, convs: map[string]*gmproto.Conversation{}, self: map[string]bool{}}
+	return &bridge{log: log, ctx: ctx, cancel: cancel, sims: map[string]*gmproto.SIMCard{}, convs: map[string]*gmproto.Conversation{}, self: map[string]bool{}, encrypted: map[string]encryption{}}
 }
 
 func (b *bridge) newClient(auth *libgm.AuthData) *libgm.Client {
@@ -265,12 +276,14 @@ func (b *bridge) pairGoogle(cmd Command) {
 			return
 		}
 		progress("google pairing: asking the phone")
-		emoji, session, err := cli.StartGaiaPairing(b.ctx, b.ctx)
+		emoji, session, err := cli.StartGaiaPairing(b.ctx, b.ctx, nil)
 		if err != nil {
 			reason := "Could not start pairing: " + err.Error()
 			switch {
 			case errors.Is(err, libgm.ErrNoDevicesFound):
 				reason = "No phone with Google Messages was found on that Google account. Sign in with the account the phone uses."
+			case errors.Is(err, events.ErrAttestationRequired):
+				reason = "Google asked for an extra security check that this PC can't do. Open Google Messages on the phone, then try again later."
 			case errors.Is(err, libgm.ErrPairingInitTimeout):
 				reason = "The phone did not answer. Make sure it is online and Google Messages is up to date."
 			}
@@ -383,23 +396,41 @@ func (b *bridge) onEvent(raw any) {
 	case *events.ClientReady:
 		b.mu.Lock()
 		for _, c := range evt.Conversations {
-			b.convs[c.GetConversationID()] = c
+			if c.GetConversationID() != "" {
+				b.convs[c.GetConversationID()] = c
+			}
 		}
 		b.mu.Unlock()
 		event("ready", map[string]any{"version": Version})
 	case *gmproto.Conversation:
+		b.resumed()
+		if evt.GetConversationID() == "" {
+			// Every chat would land in one: better none than the wrong one.
+			event("noId", nil)
+			return
+		}
 		b.mu.Lock()
 		b.convs[evt.GetConversationID()] = evt
 		b.mu.Unlock()
 		event("conversation", map[string]any{"conversation": convertConversation(evt)})
 	case *libgm.WrappedMessage:
+		b.resumed()
+		if evt.GetConversationID() == "" || evt.GetMessageID() == "" {
+			event("noId", nil)
+			return
+		}
+		b.noteEncryption(evt.Message)
 		if evt.IsOld {
 			return
 		}
 		event("message", map[string]any{"message": b.convertMessage(evt.Message)})
 	case *gmproto.Settings:
 		b.mu.Lock()
+		b.noSIM = true
 		for _, sim := range evt.GetSIMCards() {
+			if sim.GetSIMData().GetInt1() != -1 {
+				b.noSIM = false
+			}
 			b.sims[sim.GetSIMParticipant().GetID()] = sim
 			b.self[sim.GetSIMParticipant().GetID()] = true
 		}
@@ -413,7 +444,22 @@ func (b *bridge) onEvent(raw any) {
 	case *events.GaiaLoggedOut:
 		event("unpaired", map[string]any{"reason": "Signed out of Google Messages."})
 	case *events.ListenFatalError:
+		if errors.Is(evt.Error, libgm.ErrPairingPermissionDenied) || errors.Is(evt.Error, libgm.ErrPairingKeysRejected) {
+			// Trying again does not help: only pairing again does.
+			event("refused", nil)
+			return
+		}
 		event("disconnected", map[string]any{"reason": "The connection to Google Messages stopped. It will try again."})
+	case *events.PingFailed:
+		if errors.Is(evt.Error, events.ErrRequestedEntityNotFound) {
+			event("refused", nil)
+		} else if evt.ErrorCount > 1 {
+			event("state", map[string]any{"state": "retrying"})
+		}
+	case *events.NoDataReceived:
+		b.mu.Lock()
+		b.quiet = true
+		b.mu.Unlock()
 	case *events.ListenTemporaryError:
 		event("state", map[string]any{"state": "retrying"})
 	case *events.ListenRecovered:
@@ -431,6 +477,35 @@ func (b *bridge) onEvent(raw any) {
 	case *events.BrowserActive:
 		// Google Messages is open in a browser somewhere: only one web session is active at a time.
 		event("state", map[string]any{"state": "otherSessionActive"})
+	}
+}
+
+// resumed asks My Phone to load what it missed, when something comes after a long silence.
+func (b *bridge) resumed() {
+	b.mu.Lock()
+	was := b.quiet
+	b.quiet = false
+	b.mu.Unlock()
+	if was {
+		event("resync", nil)
+	}
+}
+
+// noteEncryption remembers whether a conversation is encrypted, from the line Google Messages puts in
+// it when that changes (the newest such line counts, in whatever order they come).
+func (b *bridge) noteEncryption(m *gmproto.Message) {
+	var on bool
+	switch m.GetMessageStatus().GetStatus() {
+	case gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_RCS_TO_E2EE, gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE:
+		on = true
+	case gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_RCS, gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT:
+	default:
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if known, ok := b.encrypted[m.GetConversationID()]; !ok || m.GetTimestamp() >= known.at {
+		b.encrypted[m.GetConversationID()] = encryption{on: on, at: m.GetTimestamp()}
 	}
 }
 
@@ -459,8 +534,13 @@ func (b *bridge) conversations(cmd Command) {
 	}
 	list := make([]Conversation, 0, len(convs))
 	seen := make(map[string]bool, len(convs))
+	noID := 0
 	b.mu.Lock()
 	for _, c := range convs {
+		if c.GetConversationID() == "" {
+			noID++
+			continue
+		}
 		if seen[c.GetConversationID()] {
 			continue
 		}
@@ -469,7 +549,7 @@ func (b *bridge) conversations(cmd Command) {
 		list = append(list, convertConversation(c))
 	}
 	b.mu.Unlock()
-	reply(cmd.ID, map[string]any{"conversations": list})
+	reply(cmd.ID, map[string]any{"conversations": list, "withoutId": noID})
 }
 
 func (b *bridge) messages(cmd Command) {
@@ -482,6 +562,10 @@ func (b *bridge) messages(cmd Command) {
 	if limit <= 0 {
 		limit = 100
 	}
+	if cmd.ConversationID == "" {
+		fail(cmd.ID, "no_conversation", nil)
+		return
+	}
 	resp, err := cli.FetchMessages(b.ctx, cmd.ConversationID, limit, nil)
 	if err != nil {
 		fail(cmd.ID, "request_failed", err)
@@ -489,6 +573,10 @@ func (b *bridge) messages(cmd Command) {
 	}
 	list := make([]Message, 0, len(resp.GetMessages()))
 	for _, m := range resp.GetMessages() {
+		if m.GetMessageID() == "" {
+			continue
+		}
+		b.noteEncryption(m)
 		list = append(list, b.convertMessage(m))
 	}
 	reply(cmd.ID, map[string]any{"messages": list})
@@ -512,7 +600,7 @@ func (b *bridge) sendMedia(cmd Command) {
 		fail(cmd.ID, "bad_media", errors.New("The file could not be read."))
 		return
 	}
-	media, err := cli.UploadMedia(data, cmd.Name, cmd.Mime)
+	media, err := cli.UploadMedia(b.ctx, data, cmd.Name, cmd.Mime)
 	if err != nil {
 		fail(cmd.ID, "upload_failed", err)
 		return
@@ -528,6 +616,10 @@ func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
 	cli := b.current()
 	if cli == nil {
 		fail(cmd.ID, "not_connected", nil)
+		return
+	}
+	if cmd.ConversationID == "" {
+		fail(cmd.ID, "no_conversation", nil)
 		return
 	}
 	b.mu.Lock()
@@ -548,6 +640,8 @@ func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
 		outgoing = chosen.GetSIMParticipant().GetID()
 	}
 	sim := b.sims[outgoing]
+	encrypted := b.encrypted[cmd.ConversationID].on
+	noSIM := b.noSIM
 	b.mu.Unlock()
 	tmp := fmt.Sprintf("myphone-%d", time.Now().UnixNano())
 	req := &gmproto.SendMessageRequest{
@@ -561,6 +655,9 @@ func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
 		},
 		SIMPayload: sim.GetSIMData().GetSIMPayload(),
 		TmpID:      tmp,
+		// As Google Messages for web does: an encrypted chat stays one, unless it is set to send texts.
+		ForceRCS: encrypted && conv.GetType() == gmproto.ConversationType_RCS &&
+			conv.GetSendMode() == gmproto.ConversationSendMode_SEND_MODE_AUTO,
 	}
 	if cmd.ReplyTo != "" {
 		req.Reply = &gmproto.ReplyPayload{MessageID: cmd.ReplyTo}
@@ -577,29 +674,11 @@ func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
 		resp, err = cli.SendMessage(b.ctx, req)
 	}
 	if err != nil {
-		if errors.Is(err, libgm.ErrPhoneNotResponding) {
-			// Google has it: the phone sends it once it answers, so it must not be sent again.
-			fail(cmd.ID, "send_phone_asleep", err)
-			return
-		}
-		fail(cmd.ID, "send_failed", err)
+		fail(cmd.ID, sendErrorCode(err), err)
 		return
 	}
 	if status := resp.GetStatus(); status != gmproto.SendMessageResponse_SUCCESS {
-		// The code says which refusal it was (the app logs it); the status name is in the message.
-		code := map[gmproto.SendMessageResponse_Status]string{
-			gmproto.SendMessageResponse_UNKNOWN:   "send_rejected",
-			gmproto.SendMessageResponse_FAILURE_2: "send_failure_2",
-			gmproto.SendMessageResponse_FAILURE_3: "send_failure_3",
-			gmproto.SendMessageResponse_FAILURE_4: "send_not_default",
-		}[status]
-		if code == "" {
-			code = "send_failed"
-		}
-		if status == gmproto.SendMessageResponse_UNKNOWN && strings.ContainsRune(resp.GetGoogleAccountSwitch().GetAccount(), '@') {
-			code = "send_account_switch"
-		}
-		fail(cmd.ID, code, fmt.Errorf("Google Messages did not take the message (%s)", status.String()))
+		fail(cmd.ID, refusalCode(resp, noSIM), fmt.Errorf("Google Messages did not take the message (%s)", status.String()))
 		return
 	}
 	reply(cmd.ID, nil)
@@ -609,6 +688,47 @@ var sendRetryBackoff = []time.Duration{3 * time.Second, 8 * time.Second, 20 * ti
 
 func transientSendFailure(status gmproto.SendMessageResponse_Status) bool {
 	return status == gmproto.SendMessageResponse_FAILURE_2 || status == gmproto.SendMessageResponse_FAILURE_3
+}
+
+// sendErrorCode says what became of a send that got no answer. The codes are fixed words (letters and
+// underscores): My Phone logs them.
+func sendErrorCode(err error) string {
+	var httpErr events.HTTPError
+	switch {
+	case errors.Is(err, libgm.ErrPhoneNotResponding):
+		// Google has it, so the phone may still send it.
+		return "send_phone_asleep"
+	case errors.Is(err, libgm.ErrNoServerResponse), errors.Is(err, libgm.ErrConnectionClosed),
+		errors.As(err, &httpErr) && httpErr.Resp.StatusCode >= 500:
+		// It may have reached Google.
+		return "send_unconfirmed"
+	case errors.Is(err, libgm.ErrResponseWasAccountChange):
+		return "send_account_switch"
+	case errors.Is(err, events.ErrInvalidCredentials), errors.Is(err, events.ErrRequestedEntityNotFound):
+		return "send_unpaired"
+	}
+	return "send_failed"
+}
+
+// refusalCode says why the phone refused a message.
+func refusalCode(resp *gmproto.SendMessageResponse, noSIM bool) string {
+	switch resp.GetStatus() {
+	case gmproto.SendMessageResponse_UNKNOWN:
+		if strings.ContainsRune(resp.GetGoogleAccountSwitch().GetAccount(), '@') {
+			return "send_account_switch"
+		}
+		return "send_rejected"
+	case gmproto.SendMessageResponse_FAILURE_2:
+		if noSIM {
+			return "send_no_sim"
+		}
+		return "send_refused_unknown"
+	case gmproto.SendMessageResponse_FAILURE_3:
+		return "send_refused_for_now"
+	case gmproto.SendMessageResponse_FAILURE_4:
+		return "send_not_default"
+	}
+	return "send_failed"
 }
 
 // react adds (or, with remove, takes off) an emoji reaction on a message.
@@ -658,7 +778,7 @@ func (b *bridge) setTyping(cmd Command) {
 		payload = b.sims[conv.GetDefaultOutgoingID()].GetSIMData().GetSIMPayload()
 	}
 	b.mu.Unlock()
-	if err := cli.SetTyping(b.ctx, cmd.ConversationID, payload); err != nil {
+	if err := cli.SetTyping(b.ctx, cmd.ConversationID, true, payload); err != nil {
 		fail(cmd.ID, "request_failed", err)
 		return
 	}
@@ -807,7 +927,7 @@ func (b *bridge) media(cmd Command) {
 		fail(cmd.ID, "bad_key", err)
 		return
 	}
-	body, err := cli.DownloadMedia(cmd.MediaID, key)
+	body, err := cli.DownloadMedia(b.ctx, cmd.MediaID, key)
 	if err != nil {
 		fail(cmd.ID, "download_failed", err)
 		return
