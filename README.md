@@ -10,7 +10,7 @@ This uses the same connection as messages.google.com, through [libgm](https://gi
 
 ## How My Phone talks to it
 
-One JSON object per line on standard input (commands) and standard output (replies and events). Logs go to standard error, at warning level, and never include message text, names or numbers.
+One JSON object per line on standard input (commands) and standard output (replies and events). Logs go to standard error, at warning level. A few of the library's warnings carry what it could not read, so My Phone never keeps them.
 
 Commands (each with a numeric `id`, answered by `{"id":…, "ok":true|false, …}`):
 
@@ -18,13 +18,13 @@ Commands (each with a numeric `id`, answered by `{"id":…, "ok":true|false, …
 | --- | --- | --- |
 | `start` | `session` (the JSON from a `session` event, or `null` to pair) | `pairing`: true when a QR code follows |
 | `startGoogle` | `cookies` (Google sign-in cookies: SID, HSID, SSID, APISID, SAPISID, OSID, __Secure-1PSIDTS) | `pairing`: true; an `emoji` event follows, to tap on the phone |
-| `conversations` | `limit` | `conversations`: list; `withoutId`: how many more came without an id |
-| `messages` | `conversationId`, `limit` | `messages`: list, oldest last |
-| `send` | `conversationId`, `text`, optional `replyTo`, `sim` | |
+| `conversations` | `limit`, optional `folder` (`inbox` or `archive`; both when left out) | `conversations`: list; `withoutId`: how many more came without an id; `partial`: the phone is rebuilding its messages, so something may be missing |
+| `messages` | `conversationId`, `limit` | `messages`: list, oldest last; `withoutId` and `partial` as above |
+| `send` | `conversationId`, `text`, optional `replyTo`, `sim`, `tmpId` (a UUID) | `tmpId`: the id the message comes back with; always answered within 95 seconds |
 | `markRead` | `conversationId`, `messageId` | |
 | `media` | `mediaId`, `key` (base64) | `data` (base64) |
 | `fullMedia` | `messageId`, `partId` | asks the phone to put the whole file on Google's server; the message comes again with its `mediaId` |
-| `sendMedia` | `conversationId`, `data` (base64), `name`, `mime`, optional `text`, `replyTo`, `sim` | |
+| `sendMedia` | `conversationId`, `data` (base64), `name`, `mime`, optional `text`, `replyTo`, `sim`, `tmpId` | `tmpId`, within 95 seconds of the upload (3 minutes at most) |
 | `react` | `conversationId`, `messageId`, `emoji`, `remove` | |
 | `setTyping` | `conversationId` | |
 | `newChat` | `numbers`, optional `groupName` | `conversation` |
@@ -32,12 +32,14 @@ Commands (each with a numeric `id`, answered by `{"id":…, "ok":true|false, …
 | `deleteConversation` | `conversationId`, `phone` | |
 | `archive` | `conversationId`, `archive` | |
 | `sims` | | `sims`: the phone's SIM cards |
+| `useHere` | | makes this the active Google Messages again, when it was opened somewhere else |
+| `reconnect` | optional `force` | `reconnected`: opens the stream again at once when it is down, or with `force` in any case |
 | `unpair` | | |
 | `stop` | | |
 
-Events: `qr` (`url` to show as a QR code), `emoji` (`emoji` to tap on the phone when pairing through the Google account), `paired`, `pairFailed`, `session` (keep it, encrypted, to `start` again later), `connected`, `ready`, `conversation`, `message` (with `reactions` and `replyTo`), `typing`, `state`, `resync` (load again what came during a silence), `noId` (something came without its id and was left out), `refused` (Google no longer takes this pairing), `disconnected`, `unpaired`.
+Events: `qr` (`url` to show as a QR code), `emoji` (`emoji` to tap on the phone when pairing through the Google account), `paired`, `pairFailed`, `session` (keep it, encrypted, to `start` again later), `connected` (with the helper's `version`), `conversation`, `message` (with `reactions`, `replyTo` and `tmpId`; `old`: true when it waited at Google while the helper was away), `typing`, `state` (`connected`, `retrying`, `phoneNotResponding` or `otherSessionActive`), `resync` (look for what was missed; `reason` is `active`, `silence`, `resumed`, `throttle` or `rebuilt`), `noId` (something came without its id and was left out), `refused` (Google no longer takes this pairing), `disconnected`, `unpaired`.
 
-A failed command has a `code`. For a send: `send_phone_asleep` (Google has it), `send_unconfirmed` (it may have gone), `send_rejected`, `send_refused_unknown`, `send_refused_for_now`, `send_not_default`, `send_no_sim`, `send_account_switch`, `send_unpaired`, `no_conversation`, `send_failed`.
+A failed command has a `code`. For a send: `send_phone_asleep` (Google has it), `send_unconfirmed` (it may have gone), `send_rejected`, `send_refused_unknown`, `send_refused_for_now`, `send_not_default`, `send_no_sim`, `send_account_switch`, `send_unpaired`, `no_conversation`, `send_failed`. For anything else: `no_answer` (the phone or the network did not answer) or `request_failed` (refused).
 
 ## Building
 

@@ -4,7 +4,8 @@
 // and keeps the pairing itself. It uses libgm from mautrix-gmessages and is licensed, like it,
 // under the GNU Affero General Public License v3.0 or later (see LICENSE).
 //
-// Nothing a message says, and no phone number or name, is ever written to the log (standard error).
+// This program writes nothing a message says, and no phone number or name, to the log (standard error).
+// The library can, in a warning about something it could not read: My Phone never keeps those lines.
 package main
 
 import (
@@ -15,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -26,10 +28,11 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/util"
 )
 
-// Version is reported to My Phone in the "ready" event.
-const Version = "1.2.0"
+// Version is reported to My Phone in the "connected" event.
+const Version = "1.3.0"
 
 // ---------------------------------------------------------------- Wire format
 
@@ -59,6 +62,9 @@ type Command struct {
 	Typing         bool              `json:"typing,omitempty"`    // setTyping
 	Archive        bool              `json:"archive,omitempty"`   // archive: false brings it back
 	Phone          string            `json:"phone,omitempty"`     // deleteConversation
+	TmpID          string            `json:"tmpId,omitempty"`     // send: the id the message comes back with (a UUID)
+	Folder         string            `json:"folder,omitempty"`    // conversations: inbox or archive, both when empty
+	Force          bool              `json:"force,omitempty"`     // reconnect: also when the stream looks fine
 }
 
 // Participant is a person in a conversation.
@@ -127,6 +133,7 @@ type Message struct {
 	Media          []Media    `json:"media,omitempty"`
 	Reactions      []Reaction `json:"reactions,omitempty"`
 	ReplyTo        string     `json:"replyTo,omitempty"`
+	TmpID          string     `json:"tmpId,omitempty"` // the id it was sent with, for one sent from here
 }
 
 // ---------------------------------------------------------------- Output
@@ -197,6 +204,10 @@ type bridge struct {
 	encrypted map[string]encryption
 	quiet     bool // nothing came for a while: what was missed is asked for once something comes again
 	noSIM     bool // the phone last said it has no SIM card
+
+	linkMu   sync.Mutex
+	link     link
+	activate func(context.Context) error // asks Google to deliver new messages here
 }
 
 type encryption struct {
@@ -206,7 +217,9 @@ type encryption struct {
 
 func newBridge(log zerolog.Logger) *bridge {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &bridge{log: log, ctx: ctx, cancel: cancel, sims: map[string]*gmproto.SIMCard{}, convs: map[string]*gmproto.Conversation{}, self: map[string]bool{}, encrypted: map[string]encryption{}}
+	b := &bridge{log: log, ctx: ctx, cancel: cancel, sims: map[string]*gmproto.SIMCard{}, convs: map[string]*gmproto.Conversation{}, self: map[string]bool{}, encrypted: map[string]encryption{}}
+	b.activate = b.setActive
+	return b
 }
 
 func (b *bridge) newClient(auth *libgm.AuthData) *libgm.Client {
@@ -245,7 +258,7 @@ func (b *bridge) connect(cli *libgm.Client) {
 	err := cli.Connect(b.ctx)
 	switch {
 	case err == nil:
-		event("connected", nil)
+		b.connected()
 	case errors.Is(err, events.ErrRequestedEntityNotFound), errors.Is(err, events.ErrInvalidCredentials):
 		event("unpaired", map[string]any{"reason": "Google Messages no longer knows this PC. Pair again."})
 	default:
@@ -393,15 +406,6 @@ func (b *bridge) current() *libgm.Client {
 
 func (b *bridge) onEvent(raw any) {
 	switch evt := raw.(type) {
-	case *events.ClientReady:
-		b.mu.Lock()
-		for _, c := range evt.Conversations {
-			if c.GetConversationID() != "" {
-				b.convs[c.GetConversationID()] = c
-			}
-		}
-		b.mu.Unlock()
-		event("ready", map[string]any{"version": Version})
 	case *gmproto.Conversation:
 		b.resumed()
 		if evt.GetConversationID() == "" {
@@ -420,10 +424,13 @@ func (b *bridge) onEvent(raw any) {
 			return
 		}
 		b.noteEncryption(evt.Message)
+		fields := map[string]any{"message": b.convertMessage(evt.Message)}
 		if evt.IsOld {
-			return
+			// It waited at Google while we were away. Now and then the library calls a new one old too,
+			// so My Phone decides by what it already has whether to tell the person.
+			fields["old"] = true
 		}
-		event("message", map[string]any{"message": b.convertMessage(evt.Message)})
+		event("message", fields)
 	case *gmproto.Settings:
 		b.mu.Lock()
 		b.noSIM = true
@@ -439,11 +446,18 @@ func (b *bridge) onEvent(raw any) {
 		if cli := b.current(); cli != nil {
 			b.sendSession(cli)
 		}
+	case *gmproto.UserAlertEvent:
+		b.onAlert(evt.GetAlertType())
+	case *events.HackySetActiveMayFail:
+		go b.checkActive(7 * time.Second)
 	case *gmproto.RevokePairData:
+		b.ended()
 		event("unpaired", map[string]any{"reason": "This PC was unpaired in Google Messages."})
 	case *events.GaiaLoggedOut:
+		b.ended()
 		event("unpaired", map[string]any{"reason": "Signed out of Google Messages."})
 	case *events.ListenFatalError:
+		b.ended()
 		if errors.Is(evt.Error, libgm.ErrPairingPermissionDenied) || errors.Is(evt.Error, libgm.ErrPairingKeysRejected) {
 			// Trying again does not help: only pairing again does.
 			event("refused", nil)
@@ -452,31 +466,34 @@ func (b *bridge) onEvent(raw any) {
 		event("disconnected", map[string]any{"reason": "The connection to Google Messages stopped. It will try again."})
 	case *events.PingFailed:
 		if errors.Is(evt.Error, events.ErrRequestedEntityNotFound) {
+			b.ended()
 			event("refused", nil)
+		} else if evt.ErrorCount == 0 {
+			// Not a ping: the request to deliver new messages here failed.
+			b.lostActivity()
 		} else if evt.ErrorCount > 1 {
-			event("state", map[string]any{"state": "retrying"})
+			b.changeLink(func(l *link) { l.retrying = true })
 		}
 	case *events.NoDataReceived:
+		// Most likely nobody wrote. It can also mean deliveries stopped, so My Phone looks.
 		b.mu.Lock()
 		b.quiet = true
 		b.mu.Unlock()
+		resync("silence")
 	case *events.ListenTemporaryError:
-		event("state", map[string]any{"state": "retrying"})
+		b.changeLink(func(l *link) { l.retrying = true })
 	case *events.ListenRecovered:
-		event("state", map[string]any{"state": "connected"})
+		b.changeLink(func(l *link) { l.retrying = false })
 	case *events.PhoneNotResponding:
-		event("state", map[string]any{"state": "phoneNotResponding"})
+		b.changeLink(func(l *link) { l.phoneDown = true })
 	case *events.PhoneRespondingAgain:
-		event("state", map[string]any{"state": "connected"})
+		b.changeLink(func(l *link) { l.phoneDown = false; l.retrying = false })
 	case *gmproto.TypingData:
 		event("typing", map[string]any{
 			"conversationId": evt.GetConversationID(),
 			"number":         evt.GetUser().GetNumber(),
 			"typing":         evt.GetType() == gmproto.TypingTypes_STARTED_TYPING,
 		})
-	case *events.BrowserActive:
-		// Google Messages is open in a browser somewhere: only one web session is active at a time.
-		event("state", map[string]any{"state": "otherSessionActive"})
 	}
 }
 
@@ -487,7 +504,7 @@ func (b *bridge) resumed() {
 	b.quiet = false
 	b.mu.Unlock()
 	if was {
-		event("resync", nil)
+		resync("resumed")
 	}
 }
 
@@ -521,15 +538,23 @@ func (b *bridge) conversations(cmd Command) {
 	if limit <= 0 {
 		limit = 75
 	}
-	resp, err := cli.ListConversations(b.ctx, &gmproto.ListConversationsRequest{Count: limit, Folder: gmproto.ListConversationsRequest_INBOX})
-	if err != nil {
-		fail(cmd.ID, "request_failed", err)
-		return
+	var convs []*gmproto.Conversation
+	if cmd.Folder != "archive" {
+		resp, err := cli.ListConversations(b.ctx, &gmproto.ListConversationsRequest{Count: limit, Folder: gmproto.ListConversationsRequest_INBOX})
+		if err != nil {
+			fail(cmd.ID, requestErrorCode(err), err)
+			return
+		}
+		convs = resp.GetConversations()
 	}
-	convs := resp.GetConversations()
-	// Archived ones too (marked archived), so they can be listed apart and brought back. Without
-	// them the inbox is still worth answering with.
-	if archived, err := cli.ListConversations(b.ctx, &gmproto.ListConversationsRequest{Count: limit, Folder: gmproto.ListConversationsRequest_ARCHIVE}); err == nil {
+	// Archived ones too (marked archived), so they can be listed apart and brought back. Asked for
+	// together, the inbox is still worth answering with when the archive does not come.
+	if cmd.Folder != "inbox" {
+		archived, err := cli.ListConversations(b.ctx, &gmproto.ListConversationsRequest{Count: limit, Folder: gmproto.ListConversationsRequest_ARCHIVE})
+		if err != nil && cmd.Folder == "archive" {
+			fail(cmd.ID, requestErrorCode(err), err)
+			return
+		}
 		convs = append(convs, archived.GetConversations()...)
 	}
 	list := make([]Conversation, 0, len(convs))
@@ -549,7 +574,7 @@ func (b *bridge) conversations(cmd Command) {
 		list = append(list, convertConversation(c))
 	}
 	b.mu.Unlock()
-	reply(cmd.ID, map[string]any{"conversations": list, "withoutId": noID})
+	reply(cmd.ID, map[string]any{"conversations": list, "withoutId": noID, "partial": b.rebuilding()})
 }
 
 func (b *bridge) messages(cmd Command) {
@@ -568,18 +593,28 @@ func (b *bridge) messages(cmd Command) {
 	}
 	resp, err := cli.FetchMessages(b.ctx, cmd.ConversationID, limit, nil)
 	if err != nil {
-		fail(cmd.ID, "request_failed", err)
+		fail(cmd.ID, requestErrorCode(err), err)
 		return
 	}
 	list := make([]Message, 0, len(resp.GetMessages()))
+	noID := 0
 	for _, m := range resp.GetMessages() {
 		if m.GetMessageID() == "" {
+			noID++
 			continue
 		}
 		b.noteEncryption(m)
 		list = append(list, b.convertMessage(m))
 	}
-	reply(cmd.ID, map[string]any{"messages": list})
+	reply(cmd.ID, map[string]any{"messages": list, "withoutId": noID, "partial": b.rebuilding()})
+}
+
+// rebuilding: the phone is building its message database again, so a message missing from an answer
+// need not be gone.
+func (b *bridge) rebuilding() bool {
+	b.linkMu.Lock()
+	defer b.linkMu.Unlock()
+	return b.link.rebuilding
 }
 
 func (b *bridge) sendText(cmd Command) {
@@ -600,7 +635,9 @@ func (b *bridge) sendMedia(cmd Command) {
 		fail(cmd.ID, "bad_media", errors.New("The file could not be read."))
 		return
 	}
-	media, err := cli.UploadMedia(b.ctx, data, cmd.Name, cmd.Mime)
+	uploading, cancel := context.WithTimeout(b.ctx, uploadLimit)
+	defer cancel()
+	media, err := cli.UploadMedia(uploading, data, cmd.Name, cmd.Mime)
 	if err != nil {
 		fail(cmd.ID, "upload_failed", err)
 		return
@@ -612,7 +649,16 @@ func (b *bridge) sendMedia(cmd Command) {
 	b.sendInfo(cmd, info)
 }
 
+// The longest an upload and a send take, all tries together: shorter than My Phone waits (110 s for a
+// text, 5 min for a file), so nothing is sent after it was told to the person as not answered.
+const (
+	uploadLimit = 3 * time.Minute
+	sendLimit   = 95 * time.Second
+)
+
 func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
+	ctx, cancel := context.WithTimeout(b.ctx, sendLimit)
+	defer cancel()
 	cli := b.current()
 	if cli == nil {
 		fail(cmd.ID, "not_connected", nil)
@@ -626,9 +672,14 @@ func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
 	conv := b.convs[cmd.ConversationID]
 	b.mu.Unlock()
 	if conv == nil {
-		got, err := cli.GetConversation(b.ctx, cmd.ConversationID)
+		got, err := cli.GetConversation(ctx, cmd.ConversationID)
 		if err != nil {
-			fail(cmd.ID, "no_conversation", err)
+			// Nothing was sent yet, whatever went wrong.
+			fail(cmd.ID, "send_failed", err)
+			return
+		}
+		if got == nil {
+			fail(cmd.ID, "no_conversation", nil)
 			return
 		}
 		conv = got
@@ -643,7 +694,11 @@ func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
 	encrypted := b.encrypted[cmd.ConversationID].on
 	noSIM := b.noSIM
 	b.mu.Unlock()
-	tmp := fmt.Sprintf("myphone-%d", time.Now().UnixNano())
+	// Google only gives the id back with the message when it is a UUID.
+	tmp := cmd.TmpID
+	if tmp == "" {
+		tmp = util.GenerateTmpID()
+	}
 	req := &gmproto.SendMessageRequest{
 		ConversationID: cmd.ConversationID,
 		MessagePayload: &gmproto.MessagePayload{
@@ -662,16 +717,20 @@ func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
 	if cmd.ReplyTo != "" {
 		req.Reply = &gmproto.ReplyPayload{MessageID: cmd.ReplyTo}
 	}
-	resp, err := cli.SendMessage(b.ctx, req)
-	// The phone's temporary refusals are tried again a few times, as the upstream bridge does.
+	resp, err := cli.SendMessage(ctx, req)
+	// The phone's temporary refusals are tried again a few times, as the upstream bridge does, while there
+	// is time left for an answer.
 	for attempt := 0; err == nil && transientSendFailure(resp.GetStatus()) && attempt < len(sendRetryBackoff); attempt++ {
+		if !timeToRetry(ctx, sendRetryBackoff[attempt]) {
+			break
+		}
 		select {
 		case <-b.ctx.Done():
 			fail(cmd.ID, "send_failed", b.ctx.Err())
 			return
 		case <-time.After(sendRetryBackoff[attempt]):
 		}
-		resp, err = cli.SendMessage(b.ctx, req)
+		resp, err = cli.SendMessage(ctx, req)
 	}
 	if err != nil {
 		fail(cmd.ID, sendErrorCode(err), err)
@@ -681,7 +740,14 @@ func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
 		fail(cmd.ID, refusalCode(resp, noSIM), fmt.Errorf("Google Messages did not take the message (%s)", status.String()))
 		return
 	}
-	reply(cmd.ID, nil)
+	reply(cmd.ID, map[string]any{"tmpId": tmp})
+}
+
+// timeToRetry: after the wait there is still time for the phone to answer. A try cut short would turn
+// a certain refusal into "it may have gone".
+func timeToRetry(ctx context.Context, wait time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	return !ok || time.Until(deadline) > wait+20*time.Second
 }
 
 var sendRetryBackoff = []time.Duration{3 * time.Second, 8 * time.Second, 20 * time.Second}
@@ -694,6 +760,7 @@ func transientSendFailure(status gmproto.SendMessageResponse_Status) bool {
 // underscores): My Phone logs them.
 func sendErrorCode(err error) string {
 	var httpErr events.HTTPError
+	var urlErr *url.Error
 	switch {
 	case errors.Is(err, libgm.ErrPhoneNotResponding):
 		// Google has it, so the phone may still send it.
@@ -706,8 +773,12 @@ func sendErrorCode(err error) string {
 		return "send_account_switch"
 	case errors.Is(err, events.ErrInvalidCredentials), errors.Is(err, events.ErrRequestedEntityNotFound):
 		return "send_unpaired"
+	case errors.As(err, &httpErr), errors.As(err, &urlErr):
+		// Google refused it, or it never left this PC.
+		return "send_failed"
 	}
-	return "send_failed"
+	// An answer nobody knows, such as one of another kind: it was sent, so it may have gone.
+	return "send_unconfirmed"
 }
 
 // refusalCode says why the phone refused a message.
@@ -755,7 +826,7 @@ func (b *bridge) react(cmd Command) {
 		SIMPayload:   payload,
 	})
 	if err != nil {
-		fail(cmd.ID, "request_failed", err)
+		fail(cmd.ID, requestErrorCode(err), err)
 		return
 	}
 	if !resp.GetSuccess() {
@@ -779,7 +850,7 @@ func (b *bridge) setTyping(cmd Command) {
 	}
 	b.mu.Unlock()
 	if err := cli.SetTyping(b.ctx, cmd.ConversationID, true, payload); err != nil {
-		fail(cmd.ID, "request_failed", err)
+		fail(cmd.ID, requestErrorCode(err), err)
 		return
 	}
 	reply(cmd.ID, nil)
@@ -816,7 +887,7 @@ func (b *bridge) newChat(cmd Command) {
 		resp, err = cli.GetOrCreateConversation(b.ctx, req)
 	}
 	if err != nil {
-		fail(cmd.ID, "request_failed", err)
+		fail(cmd.ID, requestErrorCode(err), err)
 		return
 	}
 	conv := resp.GetConversation()
@@ -839,7 +910,7 @@ func (b *bridge) deleteMessage(cmd Command) {
 	}
 	resp, err := cli.DeleteMessage(b.ctx, cmd.MessageID)
 	if err != nil {
-		fail(cmd.ID, "request_failed", err)
+		fail(cmd.ID, requestErrorCode(err), err)
 		return
 	}
 	if !resp.GetSuccess() {
@@ -857,7 +928,7 @@ func (b *bridge) deleteConversation(cmd Command) {
 		return
 	}
 	if err := cli.DeleteConversation(b.ctx, cmd.ConversationID, cmd.Phone); err != nil {
-		fail(cmd.ID, "request_failed", err)
+		fail(cmd.ID, requestErrorCode(err), err)
 		return
 	}
 	reply(cmd.ID, nil)
@@ -882,7 +953,7 @@ func (b *bridge) archive(cmd Command) {
 		}},
 	})
 	if err != nil {
-		fail(cmd.ID, "request_failed", err)
+		fail(cmd.ID, requestErrorCode(err), err)
 		return
 	}
 	if !resp.GetSuccess() {
@@ -910,7 +981,7 @@ func (b *bridge) markRead(cmd Command) {
 		return
 	}
 	if err := cli.MarkRead(b.ctx, cmd.ConversationID, cmd.MessageID); err != nil {
-		fail(cmd.ID, "request_failed", err)
+		fail(cmd.ID, requestErrorCode(err), err)
 		return
 	}
 	reply(cmd.ID, nil)
@@ -959,7 +1030,7 @@ func (b *bridge) fullMedia(cmd Command) {
 		return
 	}
 	if _, err := cli.GetFullSizeImage(b.ctx, cmd.MessageID, cmd.PartID); err != nil {
-		fail(cmd.ID, "request_failed", err)
+		fail(cmd.ID, requestErrorCode(err), err)
 		return
 	}
 	reply(cmd.ID, nil)
@@ -1069,6 +1140,7 @@ func (b *bridge) convertMessage(m *gmproto.Message) Message {
 	return Message{
 		Reactions:      reactions,
 		ReplyTo:        m.GetReplyMessage().GetMessageID(),
+		TmpID:          m.GetTmpID(),
 		ID:             m.GetMessageID(),
 		ConversationID: m.GetConversationID(),
 		SenderName:     m.GetSenderParticipant().GetFullName(),
@@ -1107,7 +1179,7 @@ func main() {
 		fmt.Println("myphone-rcs-bridge", Version)
 		return
 	}
-	// Warnings only, and never message content: libgm logs content only at trace level.
+	// Warnings only. A few of libgm's carry what it could not read, so My Phone never keeps these lines.
 	log := zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr, NoColor: true}).Level(zerolog.WarnLevel).With().Timestamp().Logger()
 	b := newBridge(log)
 	scanner := bufio.NewScanner(os.Stdin)
@@ -1152,6 +1224,10 @@ func main() {
 			go b.media(cmd)
 		case "fullMedia":
 			go b.fullMedia(cmd)
+		case "useHere":
+			go b.useHere(cmd)
+		case "reconnect":
+			go b.reconnect(cmd)
 		case "unpair":
 			b.unpair(cmd)
 		case "stop":

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"testing"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
@@ -37,7 +38,7 @@ func TestSendErrorCodes(t *testing.T) {
 		"send_phone_asleep":   fmt.Errorf("x: %w", libgm.ErrPhoneNotResponding),
 		"send_unconfirmed":    fmt.Errorf("%w: reset", libgm.ErrNoServerResponse),
 		"send_account_switch": libgm.ErrResponseWasAccountChange,
-		"send_failed":         errors.New("not sent"),
+		"send_failed":         &url.Error{Op: "Post", Err: errors.New("not sent")},
 	} {
 		if got := sendErrorCode(err); got != want {
 			t.Errorf("%v: got %s, want %s", err, got, want)
