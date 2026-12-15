@@ -32,7 +32,7 @@ import (
 )
 
 // Version is reported to My Phone in the "connected" event.
-const Version = "1.3.0"
+const Version = "1.4.0"
 
 // ---------------------------------------------------------------- Wire format
 
@@ -65,6 +65,7 @@ type Command struct {
 	TmpID          string            `json:"tmpId,omitempty"`     // send: the id the message comes back with (a UUID)
 	Folder         string            `json:"folder,omitempty"`    // conversations: inbox or archive, both when empty
 	Force          bool              `json:"force,omitempty"`     // reconnect: also when the stream looks fine
+	Pair           bool              `json:"pair,omitempty"`      // start: the person asked to pair, so show codes when there is no pairing
 }
 
 // Participant is a person in a conversation.
@@ -90,6 +91,8 @@ type Conversation struct {
 	Participants  []Participant `json:"participants"`
 	// The SIM (its participant id) Google Messages sends from in this conversation.
 	DefaultSIM string `json:"defaultSim"`
+	// What is sent here goes as a chat (RCS), not as a text: then a file and words are two messages.
+	SentAsChat bool `json:"sentAsChat"`
 }
 
 // Reaction is one emoji on a message, with how many people chose it.
@@ -205,6 +208,10 @@ type bridge struct {
 	quiet     bool // nothing came for a while: what was missed is asked for once something comes again
 	noSIM     bool // the phone last said it has no SIM card
 
+	// Pairing is under way, so what the client holds is not a pairing yet.
+	pairing bool
+	health  *health
+
 	linkMu   sync.Mutex
 	link     link
 	activate func(context.Context) error // asks Google to deliver new messages here
@@ -217,8 +224,10 @@ type encryption struct {
 
 func newBridge(log zerolog.Logger) *bridge {
 	ctx, cancel := context.WithCancel(context.Background())
-	b := &bridge{log: log, ctx: ctx, cancel: cancel, sims: map[string]*gmproto.SIMCard{}, convs: map[string]*gmproto.Conversation{}, self: map[string]bool{}, encrypted: map[string]encryption{}}
+	counts := &health{}
+	b := &bridge{log: log.Hook(counts), health: counts, ctx: ctx, cancel: cancel, sims: map[string]*gmproto.SIMCard{}, convs: map[string]*gmproto.Conversation{}, self: map[string]bool{}, encrypted: map[string]encryption{}}
 	b.activate = b.setActive
+	counts.reportSoon = func() { time.AfterFunc(healthSoon, counts.report) }
 	return b
 }
 
@@ -228,7 +237,8 @@ func (b *bridge) newClient(auth *libgm.AuthData) *libgm.Client {
 	return cli
 }
 
-// start connects with a stored session, or pairs anew (QR codes) when there is none.
+// start connects with a stored session. Without a usable one it pairs (QR codes) only when the person asked
+// to: a pairing that was never finished would otherwise have every start of My Phone pair again by itself.
 func (b *bridge) start(cmd Command) {
 	var auth *libgm.AuthData
 	if len(cmd.Session) > 0 && string(cmd.Session) != "null" {
@@ -239,6 +249,10 @@ func (b *bridge) start(cmd Command) {
 		}
 	}
 	if auth == nil || (auth.Browser == nil && !auth.IsGoogleAccount()) {
+		if !cmd.Pair {
+			fail(cmd.ID, "not_paired", nil)
+			return
+		}
 		reply(cmd.ID, map[string]any{"pairing": true})
 		go b.pair()
 		return
@@ -283,6 +297,7 @@ func (b *bridge) pairGoogle(cmd Command) {
 		cli.GaiaHackyDeviceSwitcher = cmd.Device
 		b.mu.Lock()
 		b.client = cli
+		b.pairing = true
 		b.mu.Unlock()
 		if err := cli.FetchConfig(b.ctx); err != nil {
 			event("pairFailed", map[string]any{"reason": "Could not reach Google Messages with that Google sign-in: " + err.Error()})
@@ -335,6 +350,7 @@ func (b *bridge) pairGoogle(cmd Command) {
 		event("paired", nil)
 		b.mu.Lock()
 		b.client = b.newClient(cli.AuthData)
+		b.pairing = false
 		next := b.client
 		b.mu.Unlock()
 		b.connect(next)
@@ -346,6 +362,7 @@ func (b *bridge) pair() {
 	cli := b.newClient(libgm.NewAuthData())
 	b.mu.Lock()
 	b.client = cli
+	b.pairing = true
 	b.paired = make(chan *gmproto.PairedData, 1)
 	paired := b.paired
 	b.mu.Unlock()
@@ -371,6 +388,7 @@ func (b *bridge) pair() {
 			event("paired", nil)
 			b.mu.Lock()
 			b.client = b.newClient(cli.AuthData)
+			b.pairing = false
 			next := b.client
 			b.mu.Unlock()
 			b.connect(next)
@@ -408,6 +426,7 @@ func (b *bridge) onEvent(raw any) {
 	switch evt := raw.(type) {
 	case *gmproto.Conversation:
 		b.resumed()
+		b.health.item(evt.GetConversationID() != "", false)
 		if evt.GetConversationID() == "" {
 			// Every chat would land in one: better none than the wrong one.
 			event("noId", nil)
@@ -419,7 +438,9 @@ func (b *bridge) onEvent(raw any) {
 		event("conversation", map[string]any{"conversation": convertConversation(evt)})
 	case *libgm.WrappedMessage:
 		b.resumed()
-		if evt.GetConversationID() == "" || evt.GetMessageID() == "" {
+		hasID := evt.GetConversationID() != "" && evt.GetMessageID() != ""
+		b.health.item(hasID, evt.IsOld)
+		if !hasID {
 			event("noId", nil)
 			return
 		}
@@ -443,7 +464,14 @@ func (b *bridge) onEvent(raw any) {
 		}
 		b.mu.Unlock()
 	case *events.AuthTokenRefreshed:
-		if cli := b.current(); cli != nil {
+		b.mu.Lock()
+		cli := b.client
+		if b.pairing {
+			// Kept now, an unfinished pairing would look like a pairing next time.
+			cli = nil
+		}
+		b.mu.Unlock()
+		if cli != nil {
 			b.sendSession(cli)
 		}
 	case *gmproto.UserAlertEvent:
@@ -623,7 +651,8 @@ func (b *bridge) sendText(cmd Command) {
 	}})
 }
 
-// sendMedia uploads a picture, video or file, then sends it (with any text as its caption).
+// sendMedia uploads a picture, video or file, then sends it (with any text as its caption: only texts have
+// those, so in a conversation that is sentAsChat My Phone sends the words as a message of their own).
 func (b *bridge) sendMedia(cmd Command) {
 	cli := b.current()
 	if cli == nil {
@@ -711,8 +740,7 @@ func (b *bridge) sendInfo(cmd Command, info []*gmproto.MessageInfo) {
 		SIMPayload: sim.GetSIMData().GetSIMPayload(),
 		TmpID:      tmp,
 		// As Google Messages for web does: an encrypted chat stays one, unless it is set to send texts.
-		ForceRCS: encrypted && conv.GetType() == gmproto.ConversationType_RCS &&
-			conv.GetSendMode() == gmproto.ConversationSendMode_SEND_MODE_AUTO,
+		ForceRCS: encrypted && sentAsChat(conv),
 	}
 	if cmd.ReplyTo != "" {
 		req.Reply = &gmproto.ReplyPayload{MessageID: cmd.ReplyTo}
@@ -1084,6 +1112,11 @@ func (b *bridge) unpair(cmd Command) {
 
 // ---------------------------------------------------------------- Conversion
 
+// sentAsChat: what is sent in this conversation goes as a chat, unless it is set to send texts.
+func sentAsChat(c *gmproto.Conversation) bool {
+	return c.GetType() == gmproto.ConversationType_RCS && c.GetSendMode() == gmproto.ConversationSendMode_SEND_MODE_AUTO
+}
+
 func convertConversation(c *gmproto.Conversation) Conversation {
 	people := make([]Participant, 0, len(c.GetParticipants()))
 	for _, p := range c.GetParticipants() {
@@ -1107,6 +1140,7 @@ func convertConversation(c *gmproto.Conversation) Conversation {
 		ReadOnly:      c.GetReadOnly(),
 		Archived:      c.GetStatus() == gmproto.ConversationStatus_ARCHIVED || c.GetStatus() == gmproto.ConversationStatus_KEEP_ARCHIVED,
 		DefaultSIM:    c.GetDefaultOutgoingID(),
+		SentAsChat:    sentAsChat(c),
 		Participants:  people,
 	}
 }
@@ -1182,6 +1216,7 @@ func main() {
 	// Warnings only. A few of libgm's carry what it could not read, so My Phone never keeps these lines.
 	log := zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr, NoColor: true}).Level(zerolog.WarnLevel).With().Timestamp().Logger()
 	b := newBridge(log)
+	go b.watchHealth()
 	scanner := bufio.NewScanner(os.Stdin)
 	// Lines carry whole files (base64) for sendMedia: room for about 100 MB.
 	scanner.Buffer(make([]byte, 1<<20), 140<<20)

@@ -78,7 +78,7 @@ func (b *bridge) changeLink(change func(l *link)) {
 // connected reports a new connection, and anything already wrong with it.
 func (b *bridge) connected() {
 	b.changeLink(func(l *link) {
-		event("connected", map[string]any{"version": Version})
+		event("connected", map[string]any{"version": Version, "library": libraryVersion()})
 		l.up = true
 		l.said = "connected"
 	})

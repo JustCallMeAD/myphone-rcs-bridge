@@ -16,7 +16,7 @@ Commands (each with a numeric `id`, answered by `{"id":…, "ok":true|false, …
 
 | `cmd` | Fields | Reply |
 | --- | --- | --- |
-| `start` | `session` (the JSON from a `session` event, or `null` to pair) | `pairing`: true when a QR code follows |
+| `start` | `session` (the JSON from a `session` event, or `null`), `pair` (true when the person asked to pair) | `pairing`: true when a QR code follows. Without a usable session and without `pair` it fails with `not_paired`: it never pairs by itself |
 | `startGoogle` | `cookies` (Google sign-in cookies: SID, HSID, SSID, APISID, SAPISID, OSID, __Secure-1PSIDTS) | `pairing`: true; an `emoji` event follows, to tap on the phone |
 | `conversations` | `limit`, optional `folder` (`inbox` or `archive`; both when left out) | `conversations`: list; `withoutId`: how many more came without an id; `partial`: the phone is rebuilding its messages, so something may be missing |
 | `messages` | `conversationId`, `limit` | `messages`: list, oldest last; `withoutId` and `partial` as above |
@@ -37,7 +37,7 @@ Commands (each with a numeric `id`, answered by `{"id":…, "ok":true|false, …
 | `unpair` | | |
 | `stop` | | |
 
-Events: `qr` (`url` to show as a QR code), `emoji` (`emoji` to tap on the phone when pairing through the Google account), `paired`, `pairFailed`, `session` (keep it, encrypted, to `start` again later), `connected` (with the helper's `version`), `conversation`, `message` (with `reactions`, `replyTo` and `tmpId`; `old`: true when it waited at Google while the helper was away), `typing`, `state` (`connected`, `retrying`, `phoneNotResponding` or `otherSessionActive`), `resync` (look for what was missed; `reason` is `active`, `silence`, `resumed`, `throttle` or `rebuilt`), `noId` (something came without its id and was left out), `refused` (Google no longer takes this pairing), `disconnected`, `unpaired`.
+Events: `qr` (`url` to show as a QR code), `emoji` (`emoji` to tap on the phone when pairing through the Google account), `paired`, `pairFailed`, `session` (keep it, encrypted, to `start` again later), `connected` (with the helper's `version` and the `library` version), `health` (counts since the last one, every half hour and a minute after something could not be read: `items` that came, `withoutId`, `undecoded`, `unknown`, `old`, and `lastItemSeconds`; never content), `conversation`, `message` (with `reactions`, `replyTo` and `tmpId`; `old`: true when it waited at Google while the helper was away), `typing`, `state` (`connected`, `retrying`, `phoneNotResponding` or `otherSessionActive`), `resync` (look for what was missed; `reason` is `active`, `silence`, `resumed`, `throttle` or `rebuilt`), `noId` (something came without its id and was left out), `refused` (Google no longer takes this pairing), `disconnected`, `unpaired`.
 
 A failed command has a `code`. For a send: `send_phone_asleep` (Google has it), `send_unconfirmed` (it may have gone), `send_rejected`, `send_refused_unknown`, `send_refused_for_now`, `send_not_default`, `send_no_sim`, `send_account_switch`, `send_unpaired`, `no_conversation`, `send_failed`. For anything else: `no_answer` (the phone or the network did not answer) or `request_failed` (refused).
 
